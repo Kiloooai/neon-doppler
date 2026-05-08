@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Neon Doppler — wavefront Doppler effect visualizer</title>
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body { background:#050505; color:#ccc; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; overflow:hidden; }
+    canvas { display:block; width:100vw; height:100vh; }
+    #ui {
+      position:absolute; top:10px; left:10px; width:300px;
+      background:rgba(10,10,20,0.85); border:1px solid #444;
+      border-radius:6px; padding:12px; font-size:13px;
+      box-shadow:0 0 10px rgba(0,255,255,0.15);
+    }
+    h2 { margin:0 0 8px 0; font-size:16px; color:#0ff; text-shadow:0 0 8px #0ff; }
+    .row { display:flex; justify-content:space-between; margin:6px 0; align-items:center; }
+    label { color:#aaa; }
+    input[type="range"] { width:180px; }
+    .val { color:#0f0; min-width:40px; text-align:right; }
+    button {
+      width:100%; margin:4px 0; padding:8px; background:#111; color:#0ff;
+      border:1px solid #0ff; border-radius:4px; cursor:pointer; font-size:13px;
+      box-shadow:0 0 6px rgba(0,255,255,0.3);
+    }
+    button:hover { background:#022; }
+    #stats {
+      position:absolute; top:10px; right:10px;
+      background:rgba(10,10,20,0.85); border:1px solid #444;
+      border-radius:6px; padding:10px 14px; font-size:12px;
+      box-shadow:0 0 10px rgba(0,255,255,0.15);
+    }
+    #hint {
+      position:absolute; bottom:10px; left:0; right:0; text-align:center;
+      font-size:12px; color:#666; pointer-events:none;
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <h2>Neon Doppler</h2>
+  <div class="row"><label>Wavelength λ</label><input id="lambda" type="range" min="20" max="300" value="100"><span class="val" id="v-lambda">100</span></div>
+  <div class="row"><label>Source speed</label><input id="speed" type="range" min="-400" max="400" value="150"><span class="val" id="v-speed">150</span></div>
+  <div class="row"><label>Glow</label><input id="glow" type="range" min="0" max="50" value="20"><span class="val" id="v-glow">20</span></div>
+  <div class="row"><label>Color mode</label><input id="colorMode" type="range" min="0" max="3" value="0"><span class="val" id="v-colorMode">0</span></div>
+  <button id="burst">Burst (10 waves)</button>
+  <button id="pause">Pause</button>
+</div>
+<div id="stats">
+  FPS: <span id="fps">0</span><br>
+  Waves: <span id="waveCount">0</span>
+</div>
+<div id="hint">Source speed >0 = moving right • Negative speed = left • Faster ahead → compression</div>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  let W, H;
+  const resize = () => { W=canvas.width=innerWidth; H=canvas.height=innerHeight; };
+  resize();
+  window.addEventListener('resize', resize);
+
+  // Parameters
+  const params = {
+    lambda: 100,    // wavelength in pixels (at stationary)
+    speed: 150,     // source velocity in px/s
+    glow: 20,
+    colorMode: 0,
+    paused: false,
+  };
+
+  // Wave speed (constant)
+  const waveSpeed = 500; // pixels per second
+
+  // Source
+  let source = { x: W/2, y: H/2, vx: params.speed };
+
+  // Wavefronts: array of {x, y, birthTime}
+  let wavefronts = [];
+
+  // Colors
+  const colorSchemes = [
+    '#00ffff', // cyan
+    '#ff00ff', // magenta
+    '#ff8800', // fire (orange-red)
+    null       // rainbow handled separately
+  ];
+
+  let lastTime = performance.now();
+  let emissionAccum = 0;
+  let totalEmitted = 0;
+
+  // UI binding
+  const bind = (id, target, prop, transform=v=>v) => {
+    const el = document.getElementById(id);
+    el.addEventListener('input', () => {
+      let val = parseFloat(el.value);
+      target[prop] = transform(val);
+      document.getElementById('v-'+id).textContent = val;
+    });
+  };
+  bind('lambda', params, 'lambda', v=>v);
+  bind('speed', params, 'speed', v=>v);
+  bind('glow', params, 'glow', v=>v);
+  bind('colorMode', params, 'colorMode', v=>Math.round(v));
+
+  document.getElementById('burst').onclick = () => {
+    for(let i=0;i<10;i++) emitWavefront();
+  };
+  const pauseBtn = document.getElementById('pause');
+  pauseBtn.onclick = () => {
+    params.paused = !params.paused;
+    pauseBtn.textContent = params.paused ? 'Resume' : 'Pause';
+  };
+
+  // Stats
+  function updateStats(fps) {
+    document.getElementById('fps').textContent = fps.toFixed(1);
+    document.getElementById('waveCount').textContent = wavefronts.length;
+  }
+
+  // Emit a wavefront at source position
+  function emitWavefront() {
+    wavefronts.push({ x: source.x, y: source.y, birth: performance.now()/1000 });
+    totalEmitted++;
+  }
+
+  // Main loop
+  let frame=0, fpsAccum=0, lastFpsUpdate=0;
+  function loop(now) {
+    const dt = (now - lastTime)/1000;
+    lastTime = now;
+    frame++;
+    fpsAccum += dt;
+    if(fpsAccum >= 0.5) {
+      const fps = frame/fpsAccum;
+      updateStats(fps);
+      frame=0; fpsAccum=0;
+    }
+
+    if(!params.paused) {
+      // Update source position
+      source.x += params.speed * dt;
+      // Bounce within margins
+      const margin = 50;
+      if(source.x < margin) {
+        source.x = margin;
+        params.speed = Math.abs(params.speed); // move right
+      } else if(source.x > W - margin) {
+        source.x = W - margin;
+        params.speed = -Math.abs(params.speed); // move left
+      }
+      // Emit wavefronts periodically
+      const period = params.lambda / waveSpeed;
+      emissionAccum += dt;
+      while(emissionAccum >= period) {
+        emitWavefront();
+        emissionAccum -= period;
+      }
+    }
+
+    // Clear
+    ctx.fillStyle = '#050505';
+    ctx.fillRect(0,0,W,H);
+
+    // Draw source
+    const schemeIdx = params.colorMode;
+    let srcColor = colorSchemes[schemeIdx] || '#ffffff';
+    ctx.shadowBlur = params.glow;
+    ctx.shadowColor = srcColor;
+    ctx.fillStyle = srcColor;
+    ctx.beginPath();
+    ctx.arc(source.x, source.y, 6, 0, Math.PI*2);
+    ctx.fill();
+
+    // Update and draw wavefronts
+    const nowSec = performance.now()/1000;
+    const maxDim = Math.max(W,H) * 1.2;
+    for(let i=wavefronts.length-1; i>=0; i--) {
+      const wf = wavefronts[i];
+      const age = nowSec - wf.birth;
+      const radius = waveSpeed * age;
+      if(radius > maxDim) {
+        wavefronts.splice(i,1);
+        continue;
+      }
+      // Color based on mode
+      let col;
+      if(params.colorMode === 3) {
+        // Rainbow: hue depends on age or index? Use HSL with hue cycling over time
+        const hue = (age * 30) % 360; // cycle slowly
+        col = `hsl(${hue}, 100%, 60%)`;
+      } else {
+        col = colorSchemes[schemeIdx];
+      }
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.shadowColor = col;
+      ctx.shadowBlur = params.glow;
+      ctx.beginPath();
+      ctx.arc(wf.x, wf.y, radius, 0, Math.PI*2);
+      ctx.stroke();
+    }
+
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
